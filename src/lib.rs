@@ -86,21 +86,108 @@ impl fmt::Display for GcompError {
 }
 
 pub fn run(config: Config) -> Result<(), GcompError> {
-    if config.decode {
-        let encoded_bytes: Vec<u8> = fs::read(config.input_file_path)?;
-        let decoded_bytes: Vec<u8> = decode(encoded_bytes);
-        let text: &str = str::from_utf8(&decoded_bytes[..])?;
-        fs::write(&config.output_file_path, text)?;
-    } else {
+    if !config.decode {
+        // Read the file content to a String.  Will throw an error if the file is empty.
         let text: String = fs::read_to_string(config.input_file_path)?;
         if text.is_empty() {
             return Err(GcompError::FileEmpty);
         }
-        let bytes: Vec<u8> = encode(text);
-        fs::write(&config.output_file_path, bytes)?;
+
+        // The encode function returns a Vec containing the bytes representing the encoded text.
+        // These bytes are then written to a file at output_file_path.
+        let encoded_bytes: Vec<u8> = encode(text);
+        fs::write(&config.output_file_path, encoded_bytes)?;
+    } else {
+        let encoded_bytes: Vec<u8> = fs::read(config.input_file_path)?;
+        let decoded_bytes: Vec<u8> = decode(encoded_bytes);
+        let text: &str = str::from_utf8(&decoded_bytes[..])?;
+        fs::write(&config.output_file_path, text)?;
     }
 
     Ok(())
+}
+
+fn encode(text: String) -> Vec<u8> {
+    // Convert the text to a slice of bytes and calculate the frequency of each unique byte.
+    // A BTreeMap is used for freq_map so that keys are ordered.  Ordering keys is necessary because
+    // freq_map needs to be rebuilt from the header data in the compressed file when decoding takes place
+    // and must be ordered to produce the same Huffman tree.
+    let text_as_bytes: &[u8] = text.as_bytes();
+    let freq_map: BTreeMap<u8, u32> = get_byte_frequencies(&text_as_bytes);
+
+    // Use freq_map to build the Huffman tree.  Node is a recursive data type.
+    // freq_map is later used again to build the header data of the compressed file, so
+    // must be passed as a reference.
+    let tree: Node = build_huffman_tree(&freq_map);
+
+
+    let mut huffman_codes: HashMap<u8, Vec<u8>> = HashMap::new();
+    generate_huffman_codes(Some(Box::new(tree)), Vec::new(), &mut huffman_codes);
+    compress_to_file(text_as_bytes, freq_map, huffman_codes)
+}
+
+// Calculates the frequency of each unique byte in text_as_bytes.
+fn get_byte_frequencies(text_as_bytes: &[u8]) -> BTreeMap<u8, u32> {
+    let mut freq_map: BTreeMap<u8, u32> = BTreeMap::new();
+    for byte in text_as_bytes {
+        freq_map.entry(*byte).and_modify(|freq: &mut u32| *freq += 1).or_insert(1);
+    }
+    freq_map
+}
+
+// Builds a Huffman tree using freq_map
+fn build_huffman_tree(freq_map: &BTreeMap<u8, u32>) -> Node {
+    let mut nodes: Vec<Node> = vec![];
+
+    // Dereference each key, value pair in freq map to create a new Node and push it to 
+    // the nodes vector.  All nodes will initially have no left/right child nodes.
+    for (k, v) in freq_map.iter() {
+        nodes.push(Node::new(Some(*k), *v, None, None));
+    }
+    
+    // Sort so that the nodes with the lowest score will be at the start of the vector.
+    nodes.sort_by(|a: &Node, b: &Node| a.score.cmp(&b.score));
+
+    // Convert the vector into a VecDeque.  This makes it easy to pop nodes off the front
+    // of the queue.
+    let mut node_queue: VecDeque<Node> = nodes.into();
+    
+    // Nodes at the front of the queue will be merged and re-inserted based on their combined
+    // score.  Eventually, this will result in only one Node being left in the queue.  This will
+    // be the base of the tree.
+    while node_queue.len() > 1 {
+        // The queue must be at least two nodes long for the loop to execute, so it's safe to use
+        // unwrap twice here.
+        let left_child: Node = node_queue.pop_front().unwrap();
+        let right_child: Node = node_queue.pop_front().unwrap();
+
+        // A merged node is created by adding the scores of the left and right nodes.
+        // To add the left and right child nodes they must be wrapped in a Box type.
+        let merged_node: Node = Node::new(
+            None, 
+            left_child.score + right_child.score,
+            Some(Box::new(left_child)),
+            Some(Box::new(right_child)),
+        );
+        
+        // Iterate over the remaining nodes in the queue.  Find the first node which
+        // has a higher score than merged_node.  The position of this node is where
+        // we will insert the merged_node.
+        let mut pos: usize = node_queue.len();
+        for (i, node) in node_queue.iter().enumerate() {
+            if node.score > merged_node.score {
+                pos = i;
+                break;
+            }
+        }
+        node_queue.insert(pos, merged_node);
+    }
+
+    // Once the loop ends, that means node_queue only has one node.
+    // It will have at least one because a merged node is inserted on every
+    // iteration of the loop, hence it's safe to use pop_front/unwrap to
+    // return the node.
+    node_queue.pop_front().unwrap()
 }
 
 fn decode(encoded_bytes: Vec<u8>) -> Vec<u8> {
@@ -150,56 +237,6 @@ fn decode(encoded_bytes: Vec<u8>) -> Vec<u8> {
     
     text_as_bytes
 
-}
-
-fn encode(text: String) -> Vec<u8> {
-    let text_as_bytes: &[u8] = text.as_bytes();
-    let freq_map: BTreeMap<u8, u32> = get_byte_frequencies(&text_as_bytes);
-    let tree: Node = build_huffman_tree(&freq_map);
-    let mut huffman_codes: HashMap<u8, Vec<u8>> = HashMap::new();
-    generate_huffman_codes(Some(Box::new(tree)), Vec::new(), &mut huffman_codes);
-    compress_to_file(text_as_bytes, freq_map, huffman_codes)
-}
-
-fn get_byte_frequencies(text_as_bytes: &[u8]) -> BTreeMap<u8, u32> {
-    let mut freq_map: BTreeMap<u8, u32> = BTreeMap::new();
-    for byte in text_as_bytes {
-        freq_map.entry(*byte).and_modify(|freq| *freq += 1).or_insert(1);
-    }
-    freq_map
-}
-
-fn build_huffman_tree(freq_map: &BTreeMap<u8, u32>) -> Node {
-    let mut nodes = vec![];
-
-    for (k, v) in freq_map.iter() {
-        nodes.push(Node::new(Some(*k), *v, None, None));
-    }
-    
-    nodes.sort_by(|a, b| a.score.cmp(&b.score));
-    let mut node_queue: VecDeque<Node> = VecDeque::from(nodes);
-    
-    while node_queue.len() > 1 {
-        let left_child = node_queue.pop_front().unwrap();
-        let right_child = node_queue.pop_front().unwrap();
-        let merged_node = Node::new(
-            None, 
-            left_child.score + right_child.score,
-            Some(Box::new(left_child)),
-            Some(Box::new(right_child)),
-        );
-        
-        let mut pos = node_queue.len();
-        for (i, node) in node_queue.iter().enumerate() {
-            if merged_node.score < node.score {
-                pos = i;
-                break;
-            }
-        }
-        node_queue.insert(pos, merged_node);
-
-    }
-    node_queue.pop_front().unwrap()
 }
 
 fn generate_huffman_codes(base: Option<Box<Node>>, code: Vec<u8>, huffman_codes: &mut HashMap<u8, Vec<u8>>) {
