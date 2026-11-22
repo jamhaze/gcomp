@@ -3,10 +3,10 @@ use std::process;
 use clap::Parser;
 
 fn main() {
-    let config = Config::parse();
+    let config: Config = Config::parse();
 
     if let Err(e) = gcomp::run(config) {
-        eprintln!("Application error: {e}");
+        eprintln!("{e}");
         process::exit(1);
     };
 }
