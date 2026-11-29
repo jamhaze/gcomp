@@ -1,3 +1,4 @@
+use std::array::TryFromSliceError;
 use std::collections::HashMap;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -33,11 +34,13 @@ pub struct Config {
         help = "Enter the path to the compressed/decompressed output file",
     )]
     output_file_path: String,
-}    
+} 
 
-// Node is a recursive data type because each Node can hold up to two child Nodes inside itself.
-// The child nodes, left and right, must therefore be wrapped in a smart pointer Box type so that the size of
-// a Node can be known at compile time.
+/*
+Node is a recursive data type because each Node can hold up to two child Nodes inside itself.
+The child nodes, left and right, must therefore be wrapped in a smart pointer Box type so that the size of
+a Node can be known at compile time.
+*/
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Node {
     byte: Option<u8>,
@@ -61,6 +64,7 @@ pub enum GcompError {
     Io(std::io::Error),
     Utf8(Utf8Error),
     FileEmpty,
+    TryFromSlice(TryFromSliceError)
 }
 
 impl From<std::io::Error> for GcompError {
@@ -75,12 +79,19 @@ impl From<Utf8Error> for GcompError {
     }
 }
 
+impl From<TryFromSliceError> for GcompError {
+    fn from(error: TryFromSliceError) -> Self {
+        GcompError::TryFromSlice(error)
+    }
+}
+
 impl fmt::Display for GcompError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             GcompError::Io(e) => write!(f, "Error: {e}"),
             GcompError::Utf8(e) => write!(f, "Error: {e}"),
             GcompError::FileEmpty => write!(f, "Error: File cannot be empty"),
+            GcompError::TryFromSlice(e) => write!(f, "Error: {e}"),
         }
     }
 }
@@ -93,43 +104,53 @@ pub fn run(config: Config) -> Result<(), GcompError> {
             return Err(GcompError::FileEmpty);
         }
 
-        // The encode function returns a Vec containing the bytes representing the encoded text.
-        // These bytes are then written to a file at output_file_path.
-        let encoded_bytes: Vec<u8> = encode(text);
-        fs::write(&config.output_file_path, encoded_bytes)?;
+        /*
+        The compress function returns a Vec containing the bytes representing the encoded text.
+        These bytes are then written to a file at output_file_path.
+        */
+        let text_as_bytes: &[u8] = text.as_bytes();
+        let compressed_bytes: Vec<u8> = compress(text_as_bytes);
+        fs::write(&config.output_file_path, compressed_bytes)?;
     } else {
-        let encoded_bytes: Vec<u8> = fs::read(config.input_file_path)?;
-        let decoded_bytes: Vec<u8> = decode(encoded_bytes);
-        let text: &str = str::from_utf8(&decoded_bytes[..])?;
+        let compressed_bytes: Vec<u8> = fs::read(config.input_file_path)?;
+        let decompressed_bytes: Vec<u8> = decompress(compressed_bytes)?;
+        let text: &str = str::from_utf8(&decompressed_bytes[..])?;
         fs::write(&config.output_file_path, text)?;
     }
 
     Ok(())
 }
 
-fn encode(text: String) -> Vec<u8> {
-    // Convert the text to a slice of bytes and calculate the frequency of each unique byte.
-    // A BTreeMap is used for freq_map so that keys are ordered.  Ordering keys is necessary because
-    // freq_map needs to be rebuilt from the header data in the compressed file when decoding takes place
-    // and must be ordered to produce the same Huffman tree.
-    let text_as_bytes: &[u8] = text.as_bytes();
-    let freq_map: BTreeMap<u8, u32> = get_byte_frequencies(&text_as_bytes);
-
-    // Use freq_map to build the Huffman tree.  Node is a recursive data type.
-    // freq_map is later used again to build the header data of the compressed file, so
-    // must be passed as a reference.
-    let tree: Node = build_huffman_tree(&freq_map);
-
-
+// Compresses the bytes from the file.
+fn compress(bytes: &[u8]) -> Vec<u8> {
+    /*
+    Ordering keys is necessary because freq_map needs to be rebuilt 
+    from the header data in the compressed file when decoding takes place
+    and must be ordered to produce the same Huffman tree. 
+    */
+    let freq_map: BTreeMap<u8, u32> = get_byte_frequencies(&bytes);
+    
     let mut huffman_codes: HashMap<u8, Vec<u8>> = HashMap::new();
-    generate_huffman_codes(Some(Box::new(tree)), Vec::new(), &mut huffman_codes);
-    compress_to_file(text_as_bytes, freq_map, huffman_codes)
+
+    // If a file only has one unique byte, the freq_map alone is enough to decode a file.
+    if freq_map.len() != 1 {
+        /*
+        freq_map is later used again to build the header data of the compressed file, so
+        must be passed as a reference.
+        */
+        let tree: Node = build_huffman_tree(&freq_map);
+        let base: Box<Node> = Box::new(tree);
+        let path: Vec<u8> = Vec::new();
+        generate_huffman_codes(base, path, &mut huffman_codes);
+    }
+
+    generate_file_content(bytes, freq_map, huffman_codes)
 }
 
-// Calculates the frequency of each unique byte in text_as_bytes.
-fn get_byte_frequencies(text_as_bytes: &[u8]) -> BTreeMap<u8, u32> {
+// Calculates the frequency of each unique byte in the byte slice.
+fn get_byte_frequencies(bytes: &[u8]) -> BTreeMap<u8, u32> {
     let mut freq_map: BTreeMap<u8, u32> = BTreeMap::new();
-    for byte in text_as_bytes {
+    for byte in bytes {
         freq_map.entry(*byte).and_modify(|freq: &mut u32| *freq += 1).or_insert(1);
     }
     freq_map
@@ -139,30 +160,37 @@ fn get_byte_frequencies(text_as_bytes: &[u8]) -> BTreeMap<u8, u32> {
 fn build_huffman_tree(freq_map: &BTreeMap<u8, u32>) -> Node {
     let mut nodes: Vec<Node> = vec![];
 
-    // Dereference each key, value pair in freq map to create a new Node and push it to 
-    // the nodes vector.  All nodes will initially have no left/right child nodes.
+    /*
+    Dereference each key, value pair in freq map to create a new Node and push it to 
+    the nodes vector.  All nodes will initially have no left/right child nodes.
+    */
     for (k, v) in freq_map.iter() {
         nodes.push(Node::new(Some(*k), *v, None, None));
     }
     
     // Sort so that the nodes with the lowest score will be at the start of the vector.
     nodes.sort_by(|a: &Node, b: &Node| a.score.cmp(&b.score));
-
-    // Convert the vector into a VecDeque.  This makes it easy to pop nodes off the front
-    // of the queue.
+    
+    /*
+    Convert the vector into a VecDeque.  This makes it easy to pop nodes off the front
+    of the queue.
+    */
     let mut node_queue: VecDeque<Node> = nodes.into();
     
-    // Nodes at the front of the queue will be merged and re-inserted based on their combined
-    // score.  Eventually, this will result in only one Node being left in the queue.  This will
-    // be the base of the tree.
+    /*
+    Nodes at the front of the queue will be merged and re-inserted based on their combined
+    score.  Eventually, this will result in only one Node being left in the queue.  This will
+    be the base of the tree.
+    */
     while node_queue.len() > 1 {
-        // The queue must be at least two nodes long for the loop to execute, so it's safe to use
-        // unwrap twice here.
+        /*
+        The queue must be at least two nodes long for the loop to execute, so it's safe to use
+        unwrap twice in a row here.
+        */
         let left_child: Node = node_queue.pop_front().unwrap();
         let right_child: Node = node_queue.pop_front().unwrap();
 
         // A merged node is created by adding the scores of the left and right nodes.
-        // To add the left and right child nodes they must be wrapped in a Box type.
         let merged_node: Node = Node::new(
             None, 
             left_child.score + right_child.score,
@@ -170,9 +198,11 @@ fn build_huffman_tree(freq_map: &BTreeMap<u8, u32>) -> Node {
             Some(Box::new(right_child)),
         );
         
-        // Iterate over the remaining nodes in the queue.  Find the first node which
-        // has a higher score than merged_node.  The position of this node is where
-        // we will insert the merged_node.
+        /*
+        Iterate over the remaining nodes in the queue.  Find the first node which
+        has a higher score than merged_node.  The position of this node is where
+        we will insert the merged_node.
+        */
         let mut pos: usize = node_queue.len();
         for (i, node) in node_queue.iter().enumerate() {
             if node.score > merged_node.score {
@@ -183,116 +213,161 @@ fn build_huffman_tree(freq_map: &BTreeMap<u8, u32>) -> Node {
         node_queue.insert(pos, merged_node);
     }
 
-    // Once the loop ends, that means node_queue only has one node.
-    // It will have at least one because a merged node is inserted on every
-    // iteration of the loop, hence it's safe to use pop_front/unwrap to
-    // return the node.
+    /*
+    Once the loop ends, that means node_queue only has one node.
+    It will have at least one because a merged node is inserted on every
+    iteration of the loop, hence it's safe to use pop_front/unwrap to
+    return the node.
+    */
     node_queue.pop_front().unwrap()
 }
 
-fn decode(encoded_bytes: Vec<u8>) -> Vec<u8> {
-    let num_unique_bytes_bytes = <[u8; 4]>::try_from(&encoded_bytes[0..4]).unwrap();
-    let num_unique_bytes: u32 = u32::from_be_bytes(num_unique_bytes_bytes);
-    println!("Number of unique bytes: {}", num_unique_bytes);
-    let total_bytes_bytes = <[u8; 4]>::try_from(&encoded_bytes[4..8]).unwrap();
-    let total_bytes: u32 = u32::from_be_bytes(total_bytes_bytes);
-    println!("Total bytes: {}", total_bytes);
+// This is a recursive function for generating Huffman codes for each unique byte.
+fn generate_huffman_codes(base: Box<Node>, path: Vec<u8>, huffman_codes: &mut HashMap<u8, Vec<u8>>) {
+    let left_node: Box<Node> = base.left.unwrap();
+    let right_node: Box<Node> = base.right.unwrap();
+
+    let mut left_path: Vec<u8> = path.clone();
+    left_path.push(0);
+
+    let mut right_path: Vec<u8> = path.clone();
+    right_path.push(1);
+
+    if let Some(x) = left_node.byte {
+        huffman_codes.insert(x, left_path);
+    } else {
+        generate_huffman_codes(left_node, left_path, huffman_codes);
+    }
+
+    if let Some(x) = right_node.byte {
+        huffman_codes.insert(x, right_path);
+    } else {
+        generate_huffman_codes(right_node, right_path, huffman_codes);
+    }
+}
+
+fn generate_file_content(bytes: &[u8], freq_map: BTreeMap<u8, u32>, huffman_codes: HashMap<u8, Vec<u8>>) -> Vec<u8> {
+    let mut file_content: Vec<u8> = Vec::new();
+
+    // It's safe to use unwrap here as it's already been checked that the file had at least one byte.
+    let num_unique_bytes: u32 = freq_map.keys().len().try_into().unwrap();
+    let total_bytes: u32 = bytes.len().try_into().unwrap();
+
+    // Add num_unique_bytes to file_content as big-endian bytes.
+    for byte in num_unique_bytes.to_be_bytes() {
+        file_content.push(byte);
+    }
+
+    // Add total bytes to the file_content as big-endian bytes.
+    for byte in total_bytes.to_be_bytes() {
+        file_content.push(byte);
+    }
+
+    // Add each key from the freq map to file_content followed by it's frequency value as big-endian bytes.
+    for (k, v) in freq_map {
+        file_content.push(k);
+
+        for byte in v.to_be_bytes() {
+            file_content.push(byte);
+        }
+    }
+
+    // Only add the encoded bits if huffman_codes is populated.
+    if huffman_codes.len() > 0 {
+        let mut current_byte: u8 = 0;
+        let mut bits_in_current_byte: u8 = 0;
+
+        // For each byte in the original text, add the huffman encoding to file_content
+        for byte in bytes {
+            // It's safe to use unwrap as all unique bytes from the text are keys in huffman_codes
+            let huffman_code: &Vec<u8> = huffman_codes.get(&byte).unwrap();
+
+            // Add each bit one-by-one
+            for bit in huffman_code {
+                // left bit shift by one and do a bitwise-or with either 00000000 or 00000001
+                current_byte = (current_byte << 1) | bit;
+                bits_in_current_byte += 1;
+
+                // Once eight bits are added, push the byte to file_content and reset.
+                if bits_in_current_byte == 8 {
+                    file_content.push(current_byte);
+                    current_byte = 0;
+                    bits_in_current_byte = 0;
+                }
+            }
+        }
+
+        // If the last byte is not complete, add 0's to the end.
+        if bits_in_current_byte > 0 {
+            current_byte <<= 8 - bits_in_current_byte;
+            file_content.push(current_byte);
+        }
+    }
+
+    file_content
+}
+
+fn decompress(compressed_bytes: Vec<u8>) -> Result<Vec<u8>, GcompError> {
+    // Read the unique byte count from the header.
+    let unique_byte_count_bytes: [u8; 4] = <[u8; 4]>::try_from(&compressed_bytes[0..4])?;
+    let unique_byte_count: u32 = u32::from_be_bytes(unique_byte_count_bytes);
+
+    // Read the total byte count from the header.
+    let total_byte_count_bytes: [u8; 4] = <[u8; 4]>::try_from(&compressed_bytes[4..8])?;
+    let total_byte_count: u32 = u32::from_be_bytes(total_byte_count_bytes);
+    
+    // Read freq_map from the header.
     let mut freq_map: BTreeMap<u8, u32> = BTreeMap::new();
-    let mut i = 0;
-    let mut offset = 8;
-    while i < num_unique_bytes {
-        let unique_byte = encoded_bytes[offset];
-        let freq_bytes = <[u8; 4]>::try_from(&encoded_bytes[offset + 1..offset + 5]).unwrap();
+    let mut i: u32 = 0;
+    let mut offset: usize = 8;
+    while i < unique_byte_count {
+        let unique_byte: u8 = compressed_bytes[offset];
+        let freq_bytes: [u8; 4] = <[u8; 4]>::try_from(&compressed_bytes[offset + 1..offset + 5])?;
         let freq: u32 = u32::from_be_bytes(freq_bytes);
         freq_map.insert(unique_byte, freq);
         i += 1;
         offset += 5;
     }
-    //println!("{:?}", &freq_map);
-    let tree = build_huffman_tree(&freq_map);
-    //println!("{:?}", &tree);
-    let mut current_node = &tree;
-    let mut text_as_bytes = Vec::new();
-    let mut bytes_read = 0;
-    while bytes_read < total_bytes {
-        let reading_frame = &encoded_bytes[offset];
-        for shift_amt in (0..8).rev() {
-            let bit = (reading_frame >> shift_amt) & 1;
-            if bit == 0 {
-                current_node = &current_node.left.as_ref().unwrap();
-            } else {
-                current_node = &current_node.right.as_ref().unwrap();
-            }
-            if let Some(byte) = current_node.byte {
-                text_as_bytes.push(byte);
-                current_node = &tree;
-                bytes_read += 1;
-                if bytes_read == total_bytes {
-                    break;
+
+    /*
+    If there is only one unique byte, add that byte to text_as_bytes freq times.
+    Else, re-build the Huffman tree to decode the compressed data.
+    */
+    //println!("{freq_map:?}");
+    let mut text_as_bytes: Vec<u8> = Vec::new();
+    if freq_map.len() == 1 {
+        let (&byte, &freq) = freq_map.first_key_value().unwrap();
+        text_as_bytes.resize(freq as usize, byte);
+    } else {
+        let tree: Node = build_huffman_tree(&freq_map);
+
+        let mut current_node: &Node = &tree;
+        let mut bytes_read: u32 = 0;
+        while bytes_read < total_byte_count {
+            let reading_frame: &u8 = &compressed_bytes[offset];
+            for shift_amt in (0..8).rev() {
+                let bit: u8 = (reading_frame >> shift_amt) & 1;
+                if bit == 0 {
+                    current_node = &current_node.left.as_ref().unwrap();
+                } else {
+                    current_node = &current_node.right.as_ref().unwrap();
+                }
+                if let Some(byte) = current_node.byte {
+                    text_as_bytes.push(byte);
+                    current_node = &tree;
+                    bytes_read += 1;
+                    if bytes_read == total_byte_count {
+                        break;
+                    }
                 }
             }
+            offset += 1;
         }
-        offset += 1;
     }
     
-    text_as_bytes
+    Ok(text_as_bytes)
 
 }
-
-fn generate_huffman_codes(base: Option<Box<Node>>, code: Vec<u8>, huffman_codes: &mut HashMap<u8, Vec<u8>>) {
-    if let Some(node) = base {
-        if let Some(x) = node.byte {
-            huffman_codes.insert(x, code.clone());
-        }
-        let mut left_code = code.clone();
-        left_code.push(0);
-        let mut right_code = code.clone();
-        right_code.push(1);
-        
-        generate_huffman_codes(node.left, left_code, huffman_codes);
-        generate_huffman_codes(node.right, right_code, huffman_codes);
-    }
-}
-
-fn compress_to_file(text_as_bytes: &[u8], freq_map: BTreeMap<u8, u32>, huffman_codes: HashMap<u8, Vec<u8>>) -> Vec<u8> {
-    let num_unique_bytes: u32 = freq_map.keys().len().try_into().unwrap();
-    let total_bytes: u32 = text_as_bytes.len().try_into().unwrap();
-    let mut bytes = Vec::new();
-    for byte in num_unique_bytes.to_be_bytes() {
-        bytes.push(byte);
-    }
-    for byte in total_bytes.to_be_bytes() {
-        bytes.push(byte);
-    }
-    for (k, v) in freq_map {
-        bytes.push(k);
-        for byte in v.to_be_bytes() {
-            bytes.push(byte);
-        }
-    }
-    let mut current_byte: u8 = 0;
-    let mut bits_in_current_byte: u8 = 0; 
-    for byte in text_as_bytes {
-        let huffman_code = huffman_codes.get(&byte).unwrap();
-        for bit in huffman_code {
-            current_byte = (current_byte << 1) | bit;
-            bits_in_current_byte += 1;
-            if bits_in_current_byte == 8 {
-                bytes.push(current_byte);
-                current_byte = 0;
-                bits_in_current_byte = 0;
-            }
-        }
-    }
-    if bits_in_current_byte > 0 {
-        current_byte <<= 8 - bits_in_current_byte;
-        bytes.push(current_byte);
-    }
-
-    bytes
-}
-
-
 
 #[cfg(test)]
 mod tests {
@@ -396,7 +471,7 @@ mod tests {
             (b'C', vec![1, 1, 1]),
         ]);
         let mut huffman_codes: HashMap<u8, Vec<u8>> = HashMap::new();
-        generate_huffman_codes(Some(Box::new(tree)), vec![], &mut huffman_codes);
+        generate_huffman_codes(Box::new(tree), vec![], &mut huffman_codes);
         assert_eq!(expected, huffman_codes);
     }
 }

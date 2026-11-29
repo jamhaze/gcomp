@@ -3,4 +3,5 @@
 todo.md
 *.fna
 *.txt
-out
+*out
+*.d
