@@ -109,12 +109,12 @@ pub fn run(config: Config) -> Result<(), GcompError> {
         These bytes are then written to a file at output_file_path.
         */
         let text_as_bytes: &[u8] = text.as_bytes();
-        let compressed_bytes: Vec<u8> = compress(text_as_bytes);
-        fs::write(&config.output_file_path, compressed_bytes)?;
+        let compressed_data: Vec<u8> = compress(text_as_bytes);
+        fs::write(&config.output_file_path, compressed_data)?;
     } else {
-        let compressed_bytes: Vec<u8> = fs::read(config.input_file_path)?;
-        let decompressed_bytes: Vec<u8> = decompress(compressed_bytes)?;
-        let text: &str = str::from_utf8(&decompressed_bytes[..])?;
+        let compressed_data: Vec<u8> = fs::read(config.input_file_path)?;
+        let decompressed_data: Vec<u8> = decompress(compressed_data)?;
+        let text: &str = str::from_utf8(&decompressed_data[..])?;
         fs::write(&config.output_file_path, text)?;
     }
 
@@ -246,12 +246,25 @@ fn generate_huffman_codes(base: Box<Node>, path: Vec<u8>, huffman_codes: &mut Ha
     }
 }
 
+// Generate the content that will go in the compressed files including a header as well as the data itself.
 fn generate_file_content(bytes: &[u8], freq_map: BTreeMap<u8, u32>, huffman_codes: HashMap<u8, Vec<u8>>) -> Vec<u8> {
     let mut file_content: Vec<u8> = Vec::new();
 
+    let bytes_len: usize = bytes.len();
+    append_header(&mut file_content, bytes_len, freq_map);
+
+    // Only add the encoded bits if huffman_codes is populated.
+    if huffman_codes.len() > 0 {
+        append_encoded_payload(&mut file_content, bytes, huffman_codes);
+    }
+
+    file_content
+}
+
+fn append_header(file_content: &mut Vec<u8>, bytes_len: usize, freq_map: BTreeMap<u8, u32>) {
     // It's safe to use unwrap here as it's already been checked that the file had at least one byte.
     let num_unique_bytes: u32 = freq_map.keys().len().try_into().unwrap();
-    let total_bytes: u32 = bytes.len().try_into().unwrap();
+    let total_bytes: u32 = bytes_len.try_into().unwrap();
 
     // Add num_unique_bytes to file_content as big-endian bytes.
     for byte in num_unique_bytes.to_be_bytes() {
@@ -271,102 +284,140 @@ fn generate_file_content(bytes: &[u8], freq_map: BTreeMap<u8, u32>, huffman_code
             file_content.push(byte);
         }
     }
+}
 
-    // Only add the encoded bits if huffman_codes is populated.
-    if huffman_codes.len() > 0 {
-        let mut current_byte: u8 = 0;
-        let mut bits_in_current_byte: u8 = 0;
+fn append_encoded_payload(file_content: &mut Vec<u8>, bytes: &[u8], huffman_codes: HashMap<u8, Vec<u8>>) {
+    let mut current_byte: u8 = 0;
+    let mut bits_in_current_byte: u8 = 0;
 
-        // For each byte in the original text, add the huffman encoding to file_content
-        for byte in bytes {
-            // It's safe to use unwrap as all unique bytes from the text are keys in huffman_codes
-            let huffman_code: &Vec<u8> = huffman_codes.get(&byte).unwrap();
+    // For each byte in the original text, add the huffman encoding to file_content
+    for byte in bytes {
+        // It's safe to use unwrap as all unique bytes from the text are keys in huffman_codes
+        let huffman_code: &Vec<u8> = huffman_codes.get(&byte).unwrap();
 
-            // Add each bit one-by-one
-            for bit in huffman_code {
-                // left bit shift by one and do a bitwise-or with either 00000000 or 00000001
-                current_byte = (current_byte << 1) | bit;
-                bits_in_current_byte += 1;
+        // Add each bit one-by-one
+        for bit in huffman_code {
+            // left bit shift by one and do a bitwise-or with either 00000000 or 00000001
+            current_byte = (current_byte << 1) | bit;
+            bits_in_current_byte += 1;
 
-                // Once eight bits are added, push the byte to file_content and reset.
-                if bits_in_current_byte == 8 {
-                    file_content.push(current_byte);
-                    current_byte = 0;
-                    bits_in_current_byte = 0;
-                }
+            // Once eight bits are added, push the byte to file_content and reset.
+            if bits_in_current_byte == 8 {
+                file_content.push(current_byte);
+                current_byte = 0;
+                bits_in_current_byte = 0;
             }
-        }
-
-        // If the last byte is not complete, add 0's to the end.
-        if bits_in_current_byte > 0 {
-            current_byte <<= 8 - bits_in_current_byte;
-            file_content.push(current_byte);
         }
     }
 
-    file_content
+    // If the last byte is not complete, add 0's to the end.
+    if bits_in_current_byte > 0 {
+        current_byte <<= 8 - bits_in_current_byte;
+        file_content.push(current_byte);
+    }
 }
 
-fn decompress(compressed_bytes: Vec<u8>) -> Result<Vec<u8>, GcompError> {
+// Decompress the file.
+fn decompress(compressed_data: Vec<u8>) -> Result<Vec<u8>, GcompError> {
+    let mut offset: usize = 0;
+    let (unique_byte_count, total_byte_count) =
+        read_fixed_header(&compressed_data, &mut offset)?;
+
+    let freq_map: BTreeMap<u8, u32> = 
+        read_freq_map(&compressed_data, unique_byte_count, &mut offset)?;
+    
+    let decoded_bytes: Vec<u8> = decode_data(freq_map, total_byte_count, compressed_data, &mut offset);
+    
+    Ok(decoded_bytes)
+}
+
+// Get the unique byte count and total byte count from the file header.
+fn read_fixed_header(compressed_data: &Vec<u8>, offset: &mut usize) -> Result<(u32, u32), GcompError> {
     // Read the unique byte count from the header.
-    let unique_byte_count_bytes: [u8; 4] = <[u8; 4]>::try_from(&compressed_bytes[0..4])?;
+    let unique_byte_count_bytes: [u8; 4] = <[u8; 4]>::try_from(&compressed_data[*offset..*offset+4])?;
     let unique_byte_count: u32 = u32::from_be_bytes(unique_byte_count_bytes);
+    *offset += 4;
 
     // Read the total byte count from the header.
-    let total_byte_count_bytes: [u8; 4] = <[u8; 4]>::try_from(&compressed_bytes[4..8])?;
+    let total_byte_count_bytes: [u8; 4] = <[u8; 4]>::try_from(&compressed_data[*offset..*offset+4])?;
     let total_byte_count: u32 = u32::from_be_bytes(total_byte_count_bytes);
-    
-    // Read freq_map from the header.
+    *offset += 4;
+
+    Ok((unique_byte_count, total_byte_count))
+}
+
+// Read freq_map from the file header.
+fn read_freq_map(compressed_data: &Vec<u8>, unique_byte_count: u32, offset: &mut usize) -> Result<BTreeMap<u8, u32>, GcompError> {
     let mut freq_map: BTreeMap<u8, u32> = BTreeMap::new();
     let mut i: u32 = 0;
-    let mut offset: usize = 8;
     while i < unique_byte_count {
-        let unique_byte: u8 = compressed_bytes[offset];
-        let freq_bytes: [u8; 4] = <[u8; 4]>::try_from(&compressed_bytes[offset + 1..offset + 5])?;
+        let unique_byte: u8 = compressed_data[*offset];
+        *offset += 1;
+        let freq_bytes: [u8; 4] = <[u8; 4]>::try_from(&compressed_data[*offset..*offset+4])?;
+        *offset += 4;
         let freq: u32 = u32::from_be_bytes(freq_bytes);
         freq_map.insert(unique_byte, freq);
         i += 1;
-        offset += 5;
     }
 
+    Ok(freq_map)
+}
+
+fn decode_data(freq_map: BTreeMap<u8, u32>, total_byte_count: u32, compressed_data: Vec<u8>, offset: &mut usize) -> Vec<u8> {
     /*
-    If there is only one unique byte, add that byte to text_as_bytes freq times.
+    If there is only one unique byte, add that byte to decoded_bytes freq times.
     Else, re-build the Huffman tree to decode the compressed data.
     */
-    //println!("{freq_map:?}");
-    let mut text_as_bytes: Vec<u8> = Vec::new();
+    let mut decoded_bytes: Vec<u8> = Vec::new();
     if freq_map.len() == 1 {
         let (&byte, &freq) = freq_map.first_key_value().unwrap();
-        text_as_bytes.resize(freq as usize, byte);
+        decoded_bytes.resize(freq as usize, byte);
     } else {
         let tree: Node = build_huffman_tree(&freq_map);
 
+        // Traverse the tree to decode the compressed bytes.
         let mut current_node: &Node = &tree;
-        let mut bytes_read: u32 = 0;
-        while bytes_read < total_byte_count {
-            let reading_frame: &u8 = &compressed_bytes[offset];
+        let mut decoded_byte_count: u32 = 0;
+        while decoded_byte_count < total_byte_count {
+            let reading_frame: &u8 = &compressed_data[*offset];
+            // Iterate over 7, 6, 5, 4, 3, 2, 1, 0
             for shift_amt in (0..8).rev() {
+                // Right shift and do a bitwise and to determine if each bit is a one or zero
                 let bit: u8 = (reading_frame >> shift_amt) & 1;
+
+                /*
+                Use the calculated bit to follow the left or right path down the tree.
+                It's safe to use unwrap here because if we get to a leaf node,
+                current_node is reset to the top node of the tree.
+                */
                 if bit == 0 {
                     current_node = &current_node.left.as_ref().unwrap();
                 } else {
                     current_node = &current_node.right.as_ref().unwrap();
                 }
+
+                // Check if current node is a leaf node.  If so, push it's byte value to decoded_bytes.
                 if let Some(byte) = current_node.byte {
-                    text_as_bytes.push(byte);
+                    decoded_bytes.push(byte);
                     current_node = &tree;
-                    bytes_read += 1;
-                    if bytes_read == total_byte_count {
+                    decoded_byte_count += 1;
+                    
+                    /*
+                    This is to break out of the for loop as there could be zeroes padded at the
+                    end of the last compressed byte which we don't want to read.
+                    */
+                    if decoded_byte_count == total_byte_count {
                         break;
                     }
                 }
             }
-            offset += 1;
+
+            // Increment the offset to read the next compressed byte.
+            *offset += 1;
         }
     }
-    
-    Ok(text_as_bytes)
 
+    decoded_bytes
 }
 
 #[cfg(test)]

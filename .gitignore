@@ -1,7 +1,3 @@
 /target
-*.gc
+/files
 todo.md
-*.fna
-*.txt
-*out
-*.d
